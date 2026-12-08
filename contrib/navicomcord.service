@@ -1,0 +1,15 @@
+[Unit]
+Description=NaviComCord - Navidrome companion for Discord
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai/Projects/NaviComCord
+EnvironmentFile=%h/ai/Projects/NaviComCord/.env
+ExecStart=%h/ai/Projects/NaviComCord/target/release/navicomcord
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
