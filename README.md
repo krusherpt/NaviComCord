@@ -103,8 +103,9 @@ Join a voice channel and run:
 
 `/play` offers Discord autocomplete: type 2+ characters in `query` and it lists
 the top 10 matches for the selected `kind` (songs by default); picking one plays
-it directly. `/play` switches that guild to manual mode until `/joinme` re-arms
-mirroring.
+it directly. `/play` switches that guild to manual mode; Feishin takes over again
+as soon as it starts or changes a playing track (or `/joinme` re-arms it
+explicitly).
 `/joinme` and `/play` work per guild, so one process can serve several servers
 at once; each guild has its own player state, queue and drift correction.
 

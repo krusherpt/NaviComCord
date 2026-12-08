@@ -79,6 +79,9 @@ pub struct Mirror {
     pub paused: bool,
     pub mode: Mode,
     pub manual_paused: bool,
+    /// Feishin entry at the moment manual mode started.
+    pub manual_song: Option<String>,
+    pub manual_was_paused: bool,
     pub last_activity: Option<Instant>,
     pub last_error: Option<String>,
 }
@@ -552,6 +555,13 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
         Err(error) => return format!("Voice call missing: {error:#}"),
     };
 
+    let feishin = shared
+        .nav
+        .now_playing()
+        .await
+        .ok()
+        .and_then(|entries| shared.nav.pick(entries));
+
     {
         let mirror = shared.mirror_for(target.guild).await;
         let mut state = mirror.lock().await;
@@ -559,6 +569,11 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
         state.mode = Mode::Manual;
         state.manual_paused = false;
         state.song_id = None;
+        state.manual_song = feishin.as_ref().map(|entry| entry.id.clone());
+        state.manual_was_paused = feishin
+            .as_ref()
+            .map(|entry| entry.play_state() != PlayState::Playing)
+            .unwrap_or(true);
         state.last_activity = Some(Instant::now());
     }
 
@@ -681,8 +696,44 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
     let force = shared.force_resync.swap(false, Ordering::SeqCst);
 
     for target in targets {
-        let mode = shared.mirror_for(target.guild).await.lock().await.mode;
-        if mode == Mode::Manual {
+        let mirror = shared.mirror_for(target.guild).await;
+
+        // Track whether Feishin was idle since manual mode started: any later
+        // play/resume should take over.
+        {
+            let mut state = mirror.lock().await;
+            if state.mode == Mode::Manual {
+                let playing = desired
+                    .as_ref()
+                    .is_some_and(|entry| entry.play_state() == PlayState::Playing);
+                if !playing {
+                    state.manual_was_paused = true;
+                }
+            }
+        }
+
+        // If Feishin started/changed a playing track, it wins over manual mode.
+        let takeover = {
+            let state = mirror.lock().await;
+            should_takeover(&state, desired.as_ref())
+        };
+        if takeover {
+            if let Some(entry) = &desired {
+                tracing::info!(
+                    guild = %target.guild,
+                    title = %entry.title,
+                    "Feishin playback changed, switching back to mirror"
+                );
+                stop_queue(ctx, target.guild).await;
+                let mut state = mirror.lock().await;
+                stop_track(&mut state);
+                state.mode = Mode::Mirror;
+                state.manual_paused = false;
+                state.manual_song = Some(entry.id.clone());
+                state.manual_was_paused = false;
+            }
+        }
+        if mirror.lock().await.mode == Mode::Manual {
             continue;
         }
         let result = match &desired {
@@ -862,6 +913,18 @@ async fn start_track(
     Ok(())
 }
 
+fn should_takeover(state: &Mirror, desired: Option<&Entry>) -> bool {
+    if state.mode != Mode::Manual {
+        return false;
+    }
+    match desired {
+        Some(entry) if entry.play_state() == PlayState::Playing => {
+            state.manual_song.as_deref() != Some(entry.id.as_str()) || state.manual_was_paused
+        }
+        _ => false,
+    }
+}
+
 fn stop_track(state: &mut Mirror) {
     if let Some(handle) = state.handle.take() {
         let _ = handle.stop();
@@ -987,5 +1050,43 @@ mod tests {
     #[test]
     fn offset_never_negative() {
         assert_eq!(start_offset_ms(&entry(0, 0), 0), 0);
+    }
+
+    fn manual_state(song: &str, was_paused: bool) -> Mirror {
+        Mirror {
+            mode: Mode::Manual,
+            manual_song: Some(song.to_string()),
+            manual_was_paused: was_paused,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn takeover_on_new_feishin_track() {
+        let state = manual_state("old", false);
+        assert!(should_takeover(&state, Some(&entry(0, 200))));
+    }
+
+    #[test]
+    fn no_takeover_for_same_playing_track() {
+        let mut state = manual_state("id", false);
+        let entry = entry(0, 200);
+        state.manual_song = Some(entry.id.clone());
+        assert!(!should_takeover(&state, Some(&entry)));
+    }
+
+    #[test]
+    fn takeover_after_feishin_resume() {
+        let mut state = manual_state("id", true);
+        let entry = entry(0, 200);
+        state.manual_song = Some(entry.id.clone());
+        assert!(should_takeover(&state, Some(&entry)));
+    }
+
+    #[test]
+    fn no_takeover_in_mirror_mode() {
+        let mut state = manual_state("old", true);
+        state.mode = Mode::Mirror;
+        assert!(!should_takeover(&state, Some(&entry(0, 200))));
     }
 }
