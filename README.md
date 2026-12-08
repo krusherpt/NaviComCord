@@ -94,18 +94,23 @@ Join a voice channel and run:
 
 | Command | Effect |
 | --- | --- |
-| `/joinme` | Join your channel and mirror the followed Navidrome player |
-| `/play query:… [kind:song\|album\|artist] [count:1-50]` | Play from the library; `album` queues the album, `artist` queues the discography (up to `count`) |
-| `/skip` | Skip the current manual track |
-| `/pause` | Pause or resume the manual queue |
-| `/stop` | Stop playback and clear the manual queue |
-| `/leave` | Disconnect from the voice channel |
+| `/njoinme` | Join your channel and mirror the followed Navidrome player |
+| `/nplay query:… [kind:song\|album\|artist] [count:1-50]` | Play from the library; `album` queues the album, `artist` queues the discography (up to `count`) |
+| `/nskip` | Skip the current manual track |
+| `/npause` | Pause or resume the manual queue |
+| `/nstop` | Stop playback and clear the manual queue |
+| `/nleave` | Disconnect from the voice channel |
 
-`/play` offers Discord autocomplete: type 2+ characters in `query` and it lists
+Commands are `n`-prefixed so they do not collide with another music bot's
+`/play` in the same server.
+
+`/nplay` offers Discord autocomplete: type 2+ characters in `query` and it lists
 the top 10 matches for the selected `kind` (songs by default); picking one plays
-it directly. `/play` switches that guild to manual mode; Feishin takes over again
-as soon as it starts or changes a playing track (or `/joinme` re-arms it
-explicitly).
+it directly. `/nplay` switches that guild to manual mode; Feishin takes over again
+as soon as it starts or changes a playing track (or `/njoinme` re-arms it
+explicitly). While music plays, the bot sets its Discord activity to the current
+track and posts/edits a now-playing embed with cover art in the voice channel's
+text chat.
 `/joinme` and `/play` work per guild, so one process can serve several servers
 at once; each guild has its own player state, queue and drift correction.
 

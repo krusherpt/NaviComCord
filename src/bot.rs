@@ -32,6 +32,7 @@ pub struct Shared {
     pub states: Mutex<HashMap<GuildId, Arc<Mutex<Mirror>>>>,
     pub active: AtomicBool,
     pub force_resync: AtomicBool,
+    pub activity_key: Mutex<Option<String>>,
     joining: Mutex<HashSet<GuildId>>,
     poller_started: AtomicBool,
 }
@@ -43,6 +44,7 @@ impl Shared {
         Ok(Self {
             active: AtomicBool::new(false),
             force_resync: AtomicBool::new(false),
+            activity_key: Mutex::new(None),
             joining: Mutex::new(HashSet::new()),
             poller_started: AtomicBool::new(false),
             cfg,
@@ -69,6 +71,13 @@ pub enum Mode {
     Manual,
 }
 
+#[derive(Debug, Clone)]
+pub struct TrackInfo {
+    pub title: String,
+    pub artist: String,
+    pub cover_art: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Mirror {
     pub song_id: Option<String>,
@@ -82,6 +91,9 @@ pub struct Mirror {
     /// Feishin entry at the moment manual mode started.
     pub manual_song: Option<String>,
     pub manual_was_paused: bool,
+    pub manual_tracks: HashMap<String, TrackInfo>,
+    pub np_key: Option<String>,
+    pub np_message: Option<MessageId>,
     pub last_activity: Option<Instant>,
     pub last_error: Option<String>,
 }
@@ -105,19 +117,19 @@ impl EventHandler for Handler {
 
         let commands = json!([
             {
-                "name": "joinme",
+                "name": "njoinme",
                 "description": "Join my voice channel and mirror my Navidrome playback",
                 "dm_permission": false,
                 "contexts": [0]
             },
             {
-                "name": "leave",
+                "name": "nleave",
                 "description": "Stop mirroring and leave the voice channel",
                 "dm_permission": false,
                 "contexts": [0]
             },
             {
-                "name": "play",
+                "name": "nplay",
                 "description": "Play music from the Navidrome library",
                 "dm_permission": false,
                 "contexts": [0],
@@ -132,19 +144,19 @@ impl EventHandler for Handler {
                 ]
             },
             {
-                "name": "skip",
+                "name": "nskip",
                 "description": "Skip the current manual track",
                 "dm_permission": false,
                 "contexts": [0]
             },
             {
-                "name": "pause",
+                "name": "npause",
                 "description": "Pause or resume the manual queue",
                 "dm_permission": false,
                 "contexts": [0]
             },
             {
-                "name": "stop",
+                "name": "nstop",
                 "description": "Stop playback and clear the manual queue",
                 "dm_permission": false,
                 "contexts": [0]
@@ -154,6 +166,15 @@ impl EventHandler for Handler {
         for guild in &ready.guilds {
             if let Err(error) = ctx.http.create_guild_commands(guild.id, &commands).await {
                 tracing::warn!(guild = %guild.id, "command registration failed: {error}");
+            }
+            // Remove the pre-rename commands (this application only).
+            let stale = ["joinme", "leave", "play", "skip", "pause", "stop"];
+            if let Ok(existing) = ctx.http.get_guild_commands(guild.id).await {
+                for command in existing {
+                    if stale.contains(&command.name.as_str()) {
+                        let _ = ctx.http.delete_guild_command(guild.id, command.id).await;
+                    }
+                }
             }
         }
 
@@ -183,12 +204,12 @@ impl EventHandler for Handler {
         }
 
         let reply = match command.data.name.as_str() {
-            "joinme" => command_joinme(&ctx, &command).await,
-            "leave" => command_leave(&ctx, &command).await,
-            "play" => command_play(&ctx, &command).await,
-            "skip" => command_skip(&ctx, &command).await,
-            "pause" => command_pause(&ctx, &command).await,
-            "stop" => command_stop(&ctx, &command).await,
+            "njoinme" => command_joinme(&ctx, &command).await,
+            "nleave" => command_leave(&ctx, &command).await,
+            "nplay" => command_play(&ctx, &command).await,
+            "nskip" => command_skip(&ctx, &command).await,
+            "npause" => command_pause(&ctx, &command).await,
+            "nstop" => command_stop(&ctx, &command).await,
             _ => "Unknown command.".to_string(),
         };
 
@@ -223,8 +244,22 @@ fn option_int(command: &CommandInteraction, name: &str) -> Option<i64> {
         })
 }
 
+fn truncate_chars(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
 fn truncate_choice(value: &str) -> String {
-    value.chars().take(100).collect()
+    truncate_chars(value, 100)
+}
+
+fn image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG") {
+        "png"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "jpg"
+    }
 }
 
 async fn handle_autocomplete(ctx: &Context, command: &CommandInteraction) {
@@ -400,7 +435,11 @@ async fn command_leave(ctx: &Context, command: &CommandInteraction) -> String {
     if let Err(error) = leave_voice(ctx, guild_id).await {
         return format!("Left, but the voice disconnect failed: {error:#}");
     }
-    "Left the voice channel. `/navicomcord action:join` resumes mirroring.".to_string()
+    if !shared.active.load(Ordering::SeqCst) {
+        *shared.activity_key.lock().await = Some("idle".to_string());
+        ctx.set_activity(None);
+    }
+    "Left the voice channel. `/njoinme` or `/nplay` starts again.".to_string()
 }
 
 fn mmss(seconds: u64) -> String {
@@ -569,6 +608,8 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
         state.mode = Mode::Manual;
         state.manual_paused = false;
         state.song_id = None;
+        state.manual_tracks.clear();
+        state.np_key = None;
         state.manual_song = feishin.as_ref().map(|entry| entry.id.clone());
         state.manual_was_paused = feishin
             .as_ref()
@@ -579,6 +620,7 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
 
     let http = shared.http.clone();
     let mut enqueued = 0usize;
+    let mut queued: Vec<(String, TrackInfo)> = Vec::new();
     {
         let mut call = call.lock().await;
         call.queue().stop();
@@ -587,9 +629,27 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
                 Ok(url) => url,
                 Err(error) => return format!("Bad stream URL: {error:#}"),
             };
-            call.enqueue_input(Input::from(HttpRequest::new(http.clone(), url)))
+            let handle = call
+                .enqueue_input(Input::from(HttpRequest::new(http.clone(), url)))
                 .await;
+            queued.push((
+                handle.uuid().to_string(),
+                TrackInfo {
+                    title: song.title.clone(),
+                    artist: song.artist.clone(),
+                    cover_art: song.cover_art.clone(),
+                },
+            ));
             enqueued += 1;
+        }
+    }
+    {
+        let mirror = shared.mirror_for(target.guild).await;
+        let mut state = mirror.lock().await;
+        state.manual_tracks.clear();
+        state.np_key = None;
+        for (uuid, info) in queued {
+            state.manual_tracks.insert(uuid, info);
         }
     }
 
@@ -694,6 +754,8 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
     let desired = shared.nav.pick(entries);
     let targets = shared.targets.lock().await.clone();
     let force = shared.force_resync.swap(false, Ordering::SeqCst);
+    let mut any_track = false;
+    let mut activity_owner = false;
 
     for target in targets {
         let mirror = shared.mirror_for(target.guild).await;
@@ -734,12 +796,46 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
             }
         }
         if mirror.lock().await.mode == Mode::Manual {
+            if let Ok(call) = connected_call(ctx, target.guild).await {
+                let current = call.lock().await.queue().current();
+                if let Some(handle) = current {
+                    let uuid = handle.uuid().to_string();
+                    let info = mirror.lock().await.manual_tracks.get(&uuid).cloned();
+                    if let Some(info) = info {
+                        let key = format!("q:{uuid}");
+                        update_now_playing(
+                            ctx,
+                            shared,
+                            target,
+                            &mirror,
+                            &key,
+                            &info,
+                            !activity_owner,
+                        )
+                        .await;
+                        activity_owner = true;
+                        any_track = true;
+                    }
+                }
+            }
             continue;
         }
         let result = match &desired {
             Some(entry) if !entry.id.is_empty() => {
                 if !ensure_connected(ctx, target).await? {
                     continue;
+                }
+                if entry.play_state() != PlayState::Stopped {
+                    let info = TrackInfo {
+                        title: entry.title.clone(),
+                        artist: entry.artist.clone(),
+                        cover_art: entry.cover_art.clone(),
+                    };
+                    let key = format!("m:{}", entry.id);
+                    update_now_playing(ctx, shared, target, &mirror, &key, &info, !activity_owner)
+                        .await;
+                    activity_owner = true;
+                    any_track = true;
                 }
                 apply_entry(ctx, shared, target, entry, force).await
             }
@@ -755,7 +851,84 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
                 .last_error = Some(format!("{error:#}"));
         }
     }
+    if !any_track {
+        set_activity(ctx, shared, "idle", None).await;
+    }
     Ok(())
+}
+
+async fn set_activity(ctx: &Context, shared: &Shared, key: &str, name: Option<String>) {
+    {
+        let mut current = shared.activity_key.lock().await;
+        if current.as_deref() == Some(key) {
+            return;
+        }
+        *current = Some(key.to_string());
+    }
+    ctx.set_activity(name.map(ActivityData::listening));
+}
+
+async fn update_now_playing(
+    ctx: &Context,
+    shared: &Shared,
+    target: Target,
+    mirror: &Arc<Mutex<Mirror>>,
+    key: &str,
+    info: &TrackInfo,
+    update_activity: bool,
+) {
+    if mirror.lock().await.np_key.as_deref() == Some(key) {
+        return;
+    }
+
+    if update_activity {
+        let label = format!("{} — {}", info.title, info.artist);
+        set_activity(ctx, shared, key, Some(truncate_chars(&label, 128))).await;
+    }
+
+    let mut embed = CreateEmbed::new()
+        .title(truncate_chars(&info.title, 256))
+        .description(truncate_chars(&info.artist, 4096))
+        .colour(Colour::from_rgb(0x1d, 0xb9, 0x54));
+    let mut files = Vec::new();
+    if let Some(cover_id) = &info.cover_art {
+        match shared.nav.cover_art(cover_id).await {
+            Ok(bytes) => {
+                let filename = format!("cover.{}", image_ext(&bytes));
+                files.push(CreateAttachment::bytes(bytes, filename.clone()));
+                embed = embed.image(format!("attachment://{filename}"));
+            }
+            Err(error) => tracing::debug!("cover fetch failed: {error:#}"),
+        }
+    }
+
+    let existing = mirror.lock().await.np_message;
+    let result = match existing {
+        Some(message_id) => {
+            let edit = EditMessage::new().embed(embed);
+            ctx.http
+                .edit_message(target.channel, message_id, &edit, files)
+                .await
+        }
+        None => {
+            let message = CreateMessage::new().embed(embed);
+            ctx.http.send_message(target.channel, files, &message).await
+        }
+    };
+
+    match result {
+        Ok(message) => {
+            let mut state = mirror.lock().await;
+            state.np_message = Some(message.id);
+            state.np_key = Some(key.to_string());
+            drop(state);
+            tracing::info!(guild = %target.guild, title = %info.title, "now playing updated");
+        }
+        Err(error) => {
+            tracing::warn!(guild = %target.guild, "now playing message failed: {error}");
+            mirror.lock().await.np_key = Some(key.to_string());
+        }
+    }
 }
 
 async fn apply_entry(
@@ -1030,6 +1203,7 @@ mod tests {
             title: String::new(),
             artist: String::new(),
             duration,
+            cover_art: None,
             position_ms,
             state: Some("playing".to_string()),
             player_name: Some("Feishin".to_string()),
