@@ -865,7 +865,9 @@ async fn set_activity(ctx: &Context, shared: &Shared, key: &str, name: Option<St
         }
         *current = Some(key.to_string());
     }
-    ctx.set_activity(name.map(ActivityData::listening));
+    // Bots reliably display "Playing …"; "Listening to …" is often ignored.
+    tracing::info!(activity = ?name, "presence updated");
+    ctx.set_activity(name.map(ActivityData::playing));
 }
 
 async fn update_now_playing(
