@@ -101,7 +101,10 @@ Join a voice channel and run:
 | `/stop` | Stop playback and clear the manual queue |
 | `/leave` | Disconnect from the voice channel |
 
-`/play` switches that guild to manual mode until `/joinme` re-arms mirroring.
+`/play` offers Discord autocomplete: type 2+ characters in `query` and it lists
+the top 10 matches for the selected `kind` (songs by default); picking one plays
+it directly. `/play` switches that guild to manual mode until `/joinme` re-arms
+mirroring.
 `/joinme` and `/play` work per guild, so one process can serve several servers
 at once; each guild has its own player state, queue and drift correction.
 

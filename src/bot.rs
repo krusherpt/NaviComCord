@@ -119,7 +119,7 @@ impl EventHandler for Handler {
                 "dm_permission": false,
                 "contexts": [0],
                 "options": [
-                    {"type": 3, "name": "query", "description": "Song, album or artist", "required": true},
+                    {"type": 3, "name": "query", "description": "Song, album or artist", "required": true, "autocomplete": true},
                     {"type": 3, "name": "kind", "description": "What to search for (default: song)", "choices": [
                         {"name": "song", "value": "song"},
                         {"name": "album", "value": "album"},
@@ -165,8 +165,13 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(command) = interaction else {
-            return;
+        let command = match interaction {
+            Interaction::Autocomplete(command) => {
+                handle_autocomplete(&ctx, &command).await;
+                return;
+            }
+            Interaction::Command(command) => command,
+            _ => return,
         };
 
         if let Err(error) = command.defer_ephemeral(&ctx).await {
@@ -213,6 +218,72 @@ fn option_int(command: &CommandInteraction, name: &str) -> Option<i64> {
             CommandDataOptionValue::Integer(value) => Some(*value),
             _ => None,
         })
+}
+
+fn truncate_choice(value: &str) -> String {
+    value.chars().take(100).collect()
+}
+
+async fn handle_autocomplete(ctx: &Context, command: &CommandInteraction) {
+    let focused = command
+        .data
+        .options
+        .iter()
+        .find_map(|option| match &option.value {
+            CommandDataOptionValue::Autocomplete { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let kind = option_str(command, "kind").unwrap_or_else(|| "song".to_string());
+
+    let mut response = CreateAutocompleteResponse::new();
+    if focused.trim().chars().count() >= 2 {
+        let shared = shared();
+        let nav = &shared.nav;
+        let choices: Vec<(String, String)> = match kind.as_str() {
+            "album" => nav
+                .search_albums(&focused, 10)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|album| {
+                    (
+                        format!(
+                            "{} — {} ({} tracks)",
+                            album.name, album.artist, album.song_count
+                        ),
+                        format!("album:{}", album.id),
+                    )
+                })
+                .collect(),
+            "artist" => nav
+                .search_artists(&focused, 10)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|artist| (artist.name.clone(), format!("artist:{}", artist.id)))
+                .collect(),
+            _ => nav
+                .search_songs(&focused, 10)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|song| {
+                    (
+                        format!("{} — {}", song.title, song.artist),
+                        format!("song:{}", song.id),
+                    )
+                })
+                .collect(),
+        };
+        for (name, value) in choices {
+            response = response.add_string_choice(truncate_choice(&name), value);
+        }
+    }
+
+    let _ = command
+        .create_response(&ctx.http, CreateInteractionResponse::Autocomplete(response))
+        .await;
 }
 
 /// Join the invoker's channel (if needed) and register it as a target.
@@ -348,71 +419,122 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
     };
     let shared = shared();
 
-    let (songs, description) = match kind.as_str() {
-        "album" => {
-            let albums = match shared.nav.search_albums(&query, 1).await {
-                Ok(albums) => albums,
-                Err(error) => return format!("Album search failed: {error:#}"),
-            };
-            let Some(album) = albums.into_iter().next() else {
-                return format!("No album matching `{query}`.");
-            };
-            let songs = match shared.nav.album_songs(&album.id).await {
-                Ok(songs) => songs,
-                Err(error) => return format!("Loading album failed: {error:#}"),
-            };
-            (
-                songs,
-                format!(
-                    "album **{}** — {} ({} tracks)",
-                    album.name, album.artist, album.song_count
-                ),
-            )
-        }
-        "artist" => {
-            let artists = match shared.nav.search_artists(&query, 1).await {
-                Ok(artists) => artists,
-                Err(error) => return format!("Artist search failed: {error:#}"),
-            };
-            let mut songs = Vec::new();
-            let mut name = query.clone();
-            if let Some(artist) = artists.into_iter().next() {
-                name = artist.name.clone();
-                match shared.nav.artist_albums(&artist.id).await {
-                    Ok(albums) => {
-                        for album in albums {
-                            if songs.len() >= count as usize {
-                                break;
-                            }
-                            match shared.nav.album_songs(&album.id).await {
-                                Ok(mut tracks) => songs.append(&mut tracks),
-                                Err(error) => {
-                                    tracing::warn!(album = %album.name, "album load failed: {error:#}");
-                                }
+    // Autocomplete selections arrive encoded as `kind:id`.
+    let direct = if let Some((tag, id)) = query
+        .split_once(':')
+        .filter(|(tag, id)| matches!(*tag, "song" | "album" | "artist") && !id.is_empty())
+    {
+        match tag {
+            "song" => match shared.nav.get_song(id).await {
+                Ok(Some(song)) => Some((vec![song], format!("`{query}`"))),
+                Ok(None) => return format!("No song with id `{id}`."),
+                Err(error) => return format!("Song lookup failed: {error:#}"),
+            },
+            "album" => match shared.nav.album_detail(id).await {
+                Ok(Some((name, artist, tracks))) => {
+                    let total = tracks.len();
+                    Some((
+                        tracks,
+                        format!("album **{name}** — {artist} ({total} tracks)"),
+                    ))
+                }
+                Ok(None) => return format!("No album with id `{id}`."),
+                Err(error) => return format!("Album lookup failed: {error:#}"),
+            },
+            _ => match shared.nav.artist_name_and_albums(id).await {
+                Ok(Some((name, albums))) => {
+                    let mut songs = Vec::new();
+                    for album in albums {
+                        if songs.len() >= count as usize {
+                            break;
+                        }
+                        match shared.nav.album_songs(&album.id).await {
+                            Ok(mut tracks) => songs.append(&mut tracks),
+                            Err(error) => {
+                                tracing::warn!(album = %album.name, "album load failed: {error:#}");
                             }
                         }
                     }
-                    Err(error) => tracing::warn!("artist albums failed: {error:#}"),
+                    songs.truncate(count as usize);
+                    Some((songs, format!("artist **{name}**")))
                 }
-            }
-            if songs.is_empty() {
-                songs = match shared.nav.top_songs(&query, count).await {
-                    Ok(songs) if !songs.is_empty() => songs,
-                    _ => match shared.nav.search_songs(&query, count).await {
-                        Ok(songs) => songs,
-                        Err(error) => return format!("Search failed: {error:#}"),
-                    },
-                };
-            }
-            songs.truncate(count as usize);
-            (songs, format!("artist **{name}**"))
+                Ok(None) => return format!("No artist with id `{id}`."),
+                Err(error) => return format!("Artist lookup failed: {error:#}"),
+            },
         }
-        _ => {
-            let songs = match shared.nav.search_songs(&query, count).await {
-                Ok(songs) => songs,
-                Err(error) => return format!("Search failed: {error:#}"),
-            };
-            (songs, format!("`{query}`"))
+    } else {
+        None
+    };
+
+    let (songs, description) = if let Some(direct) = direct {
+        direct
+    } else {
+        match kind.as_str() {
+            "album" => {
+                let albums = match shared.nav.search_albums(&query, 1).await {
+                    Ok(albums) => albums,
+                    Err(error) => return format!("Album search failed: {error:#}"),
+                };
+                let Some(album) = albums.into_iter().next() else {
+                    return format!("No album matching `{query}`.");
+                };
+                let songs = match shared.nav.album_songs(&album.id).await {
+                    Ok(songs) => songs,
+                    Err(error) => return format!("Loading album failed: {error:#}"),
+                };
+                (
+                    songs,
+                    format!(
+                        "album **{}** — {} ({} tracks)",
+                        album.name, album.artist, album.song_count
+                    ),
+                )
+            }
+            "artist" => {
+                let artists = match shared.nav.search_artists(&query, 1).await {
+                    Ok(artists) => artists,
+                    Err(error) => return format!("Artist search failed: {error:#}"),
+                };
+                let mut songs = Vec::new();
+                let mut name = query.clone();
+                if let Some(artist) = artists.into_iter().next() {
+                    name = artist.name.clone();
+                    match shared.nav.artist_albums(&artist.id).await {
+                        Ok(albums) => {
+                            for album in albums {
+                                if songs.len() >= count as usize {
+                                    break;
+                                }
+                                match shared.nav.album_songs(&album.id).await {
+                                    Ok(mut tracks) => songs.append(&mut tracks),
+                                    Err(error) => {
+                                        tracing::warn!(album = %album.name, "album load failed: {error:#}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => tracing::warn!("artist albums failed: {error:#}"),
+                    }
+                }
+                if songs.is_empty() {
+                    songs = match shared.nav.top_songs(&query, count).await {
+                        Ok(songs) if !songs.is_empty() => songs,
+                        _ => match shared.nav.search_songs(&query, count).await {
+                            Ok(songs) => songs,
+                            Err(error) => return format!("Search failed: {error:#}"),
+                        },
+                    };
+                }
+                songs.truncate(count as usize);
+                (songs, format!("artist **{name}**"))
+            }
+            _ => {
+                let songs = match shared.nav.search_songs(&query, count).await {
+                    Ok(songs) => songs,
+                    Err(error) => return format!("Search failed: {error:#}"),
+                };
+                (songs, format!("`{query}`"))
+            }
         }
     };
 

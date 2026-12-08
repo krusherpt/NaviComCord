@@ -101,6 +101,8 @@ pub struct Artist {
 
 #[derive(Debug, Deserialize)]
 struct ArtistDetail {
+    #[serde(default)]
+    name: String,
     #[serde(default, deserialize_with = "one_or_many")]
     album: Vec<Album>,
 }
@@ -117,6 +119,10 @@ struct SearchResult {
 
 #[derive(Debug, Deserialize)]
 struct AlbumDetail {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    artist: String,
     #[serde(default, deserialize_with = "one_or_many")]
     song: Vec<Song>,
 }
@@ -157,6 +163,8 @@ struct Response {
     top_songs: Option<TopSongs>,
     #[serde(default)]
     artist: Option<ArtistDetail>,
+    #[serde(default)]
+    song: Option<Song>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +303,33 @@ impl Navidrome {
             )
             .await?;
         Ok(response.search_result.map(|r| r.artist).unwrap_or_default())
+    }
+
+    pub async fn get_song(&self, song_id: &str) -> Result<Option<Song>> {
+        let response = self.get("getSong", &[("id", song_id.to_string())]).await?;
+        Ok(response.song)
+    }
+
+    pub async fn album_detail(
+        &self,
+        album_id: &str,
+    ) -> Result<Option<(String, String, Vec<Song>)>> {
+        let response = self
+            .get("getAlbum", &[("id", album_id.to_string())])
+            .await?;
+        Ok(response
+            .album
+            .map(|album| (album.name, album.artist, album.song)))
+    }
+
+    pub async fn artist_name_and_albums(
+        &self,
+        artist_id: &str,
+    ) -> Result<Option<(String, Vec<Album>)>> {
+        let response = self
+            .get("getArtist", &[("id", artist_id.to_string())])
+            .await?;
+        Ok(response.artist.map(|artist| (artist.name, artist.album)))
     }
 
     pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
