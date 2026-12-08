@@ -31,6 +31,7 @@ songbird = { version = "0.6", default-features = false, features = [
     "serenity",
     "rustls",
     "tungstenite",
+    "builtin-queue",
 ] }
 # Songbird's symphonia dependency has no format features enabled; enable the
 # codecs/containers the bot can request from Navidrome.

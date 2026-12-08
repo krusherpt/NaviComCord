@@ -65,7 +65,7 @@ impl Config {
             sync_lead_ms: opt("SYNC_LEAD_MS")
                 .map(|v| num(&v, "SYNC_LEAD_MS"))
                 .transpose()?
-                .unwrap_or(400),
+                .unwrap_or(1800),
             resync_threshold_ms: opt("RESYNC_THRESHOLD_MS")
                 .map(|v| num(&v, "RESYNC_THRESHOLD_MS"))
                 .transpose()?

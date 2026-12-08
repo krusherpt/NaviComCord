@@ -73,7 +73,7 @@ Copy `.env.example` to `.env`:
 | `POLL_INTERVAL_MS` | `2000` | Now-playing poll interval |
 | `STREAM_FORMAT` | `mp3` | Server-side transcode format (`mp3`, `opus`, `flac`, `aac`) |
 | `STREAM_BITRATE_KBPS` | `192` | Transcode bitrate |
-| `SYNC_LEAD_MS` | `400` | Start ahead of the source position |
+| `SYNC_LEAD_MS` | `1800` | Start ahead of the source position |
 | `RESYNC_THRESHOLD_MS` | `2500` | Drift that triggers a restart |
 | `IDLE_LEAVE_SECS` | `300` | Leave voice after this long with nothing playing |
 
@@ -83,19 +83,27 @@ Copy `.env.example` to `.env`:
 # Validate Navidrome credentials and see what would be mirrored (no Discord needed)
 cargo run --release -- --check
 
+# Search the library, no Discord needed
+cargo run --release -- --search "karetus"
+
 # Run the bot
 cargo run --release
 ```
 
 Join a voice channel and run:
 
-```
-/joinme
-```
+| Command | Effect |
+| --- | --- |
+| `/joinme` | Join your channel and mirror the followed Navidrome player |
+| `/play query:… [kind:song\|album\|artist] [count:1-50]` | Play from the library; `album` queues the album, `artist` queues the discography (up to `count`) |
+| `/skip` | Skip the current manual track |
+| `/pause` | Pause or resume the manual queue |
+| `/stop` | Stop playback and clear the manual queue |
+| `/leave` | Disconnect from the voice channel |
 
-The bot joins that channel and mirrors the followed player. `/leave` stops it.
-`/joinme` works per guild, so one process can mirror into several servers at
-once; each guild has its own player state and drift correction.
+`/play` switches that guild to manual mode until `/joinme` re-arms mirroring.
+`/joinme` and `/play` work per guild, so one process can serve several servers
+at once; each guild has its own player state, queue and drift correction.
 
 ## systemd (user service)
 
@@ -115,7 +123,8 @@ systemctl --user enable --now navicomcord
 
 ## Limitations
 
-- One voice channel per process; one followed player at a time.
+- One voice channel per guild; one followed Navidrome player at a time.
+- Manual `/play` temporarily replaces mirroring in that guild; `/joinme` restores it.
 - Sync precision is bounded by the server's playback report cadence and by Discord's
   voice latency (roughly ±1 s after resync).
 - The bot re-encodes to Opus at Songbird's default bitrate; it does not use Opus

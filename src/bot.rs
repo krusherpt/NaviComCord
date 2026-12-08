@@ -62,6 +62,13 @@ impl Shared {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Mirror,
+    Manual,
+}
+
 #[derive(Default)]
 pub struct Mirror {
     pub song_id: Option<String>,
@@ -70,6 +77,8 @@ pub struct Mirror {
     pub handle: Option<TrackHandle>,
     pub base_ms: i64,
     pub paused: bool,
+    pub mode: Mode,
+    pub manual_paused: bool,
     pub last_activity: Option<Instant>,
     pub last_error: Option<String>,
 }
@@ -103,6 +112,39 @@ impl EventHandler for Handler {
                 "description": "Stop mirroring and leave the voice channel",
                 "dm_permission": false,
                 "contexts": [0]
+            },
+            {
+                "name": "play",
+                "description": "Play music from the Navidrome library",
+                "dm_permission": false,
+                "contexts": [0],
+                "options": [
+                    {"type": 3, "name": "query", "description": "Song, album or artist", "required": true},
+                    {"type": 3, "name": "kind", "description": "What to search for (default: song)", "choices": [
+                        {"name": "song", "value": "song"},
+                        {"name": "album", "value": "album"},
+                        {"name": "artist", "value": "artist"}
+                    ]},
+                    {"type": 4, "name": "count", "description": "How many songs to queue (song/artist)", "min_value": 1, "max_value": 50}
+                ]
+            },
+            {
+                "name": "skip",
+                "description": "Skip the current manual track",
+                "dm_permission": false,
+                "contexts": [0]
+            },
+            {
+                "name": "pause",
+                "description": "Pause or resume the manual queue",
+                "dm_permission": false,
+                "contexts": [0]
+            },
+            {
+                "name": "stop",
+                "description": "Stop playback and clear the manual queue",
+                "dm_permission": false,
+                "contexts": [0]
             }
         ]);
 
@@ -127,20 +169,92 @@ impl EventHandler for Handler {
             return;
         };
 
+        if let Err(error) = command.defer_ephemeral(&ctx).await {
+            tracing::warn!("interaction defer failed: {error}");
+            return;
+        }
+
         let reply = match command.data.name.as_str() {
             "joinme" => command_joinme(&ctx, &command).await,
             "leave" => command_leave(&ctx, &command).await,
-            _ => return,
+            "play" => command_play(&ctx, &command).await,
+            "skip" => command_skip(&ctx, &command).await,
+            "pause" => command_pause(&ctx, &command).await,
+            "stop" => command_stop(&ctx, &command).await,
+            _ => "Unknown command.".to_string(),
         };
 
-        let response = CreateInteractionResponse::Message(
-            CreateInteractionResponseMessage::new()
-                .content(reply)
-                .ephemeral(true),
-        );
-        if let Err(error) = command.create_response(&ctx.http, response).await {
+        let response = EditInteractionResponse::new().content(reply);
+        if let Err(error) = command.edit_response(&ctx.http, response).await {
             tracing::warn!("interaction response failed: {error}");
         }
+    }
+}
+
+fn option_str(command: &CommandInteraction, name: &str) -> Option<String> {
+    command
+        .data
+        .options
+        .iter()
+        .find(|option| option.name == name)
+        .and_then(|option| match &option.value {
+            CommandDataOptionValue::String(value) => Some(value.clone()),
+            _ => None,
+        })
+}
+
+fn option_int(command: &CommandInteraction, name: &str) -> Option<i64> {
+    command
+        .data
+        .options
+        .iter()
+        .find(|option| option.name == name)
+        .and_then(|option| match &option.value {
+            CommandDataOptionValue::Integer(value) => Some(*value),
+            _ => None,
+        })
+}
+
+/// Join the invoker's channel (if needed) and register it as a target.
+async fn resolve_target(ctx: &Context, command: &CommandInteraction) -> Result<Target, String> {
+    let guild_id = command
+        .guild_id
+        .ok_or_else(|| "Use this in a server.".to_string())?;
+    let channel = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|guild| {
+            guild
+                .voice_states
+                .get(&command.user.id)
+                .and_then(|state| state.channel_id)
+        })
+        .ok_or_else(|| "Join a voice channel first.".to_string())?;
+
+    let target = Target {
+        guild: guild_id,
+        channel,
+    };
+    if !ensure_connected(ctx, target)
+        .await
+        .map_err(|error| format!("Voice join failed: {error:#}"))?
+    {
+        return Err("Voice connection did not complete; try again in a moment.".to_string());
+    }
+
+    let shared = shared();
+    {
+        let mut targets = shared.targets.lock().await;
+        targets.retain(|existing| existing.guild != guild_id);
+        targets.push(target);
+        shared.active.store(true, Ordering::SeqCst);
+    }
+    Ok(target)
+}
+
+async fn stop_queue(ctx: &Context, guild_id: GuildId) {
+    if let Ok(call) = connected_call(ctx, guild_id).await {
+        call.lock().await.queue().stop();
     }
 }
 
@@ -201,15 +315,224 @@ async fn command_leave(ctx: &Context, command: &CommandInteraction) -> String {
         shared.active.store(!targets.is_empty(), Ordering::SeqCst);
     }
     shared.joining.lock().await.remove(&guild_id);
+    stop_queue(ctx, guild_id).await;
     {
         let mirror = shared.mirror_for(guild_id).await;
         let mut state = mirror.lock().await;
         stop_track(&mut state);
+        state.mode = Mode::Mirror;
+        state.manual_paused = false;
     }
     if let Err(error) = leave_voice(ctx, guild_id).await {
         return format!("Left, but the voice disconnect failed: {error:#}");
     }
     "Left the voice channel. `/navicomcord action:join` resumes mirroring.".to_string()
+}
+
+fn mmss(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
+    let query = match option_str(command, "query") {
+        Some(query) if !query.trim().is_empty() => query,
+        _ => return "Give me a song, album or artist.".to_string(),
+    };
+    let kind = option_str(command, "kind").unwrap_or_else(|| "song".to_string());
+    let count = option_int(command, "count").unwrap_or(if kind == "artist" { 20 } else { 1 });
+    let count = count.clamp(1, 50) as u32;
+
+    let target = match resolve_target(ctx, command).await {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let shared = shared();
+
+    let (songs, description) = match kind.as_str() {
+        "album" => {
+            let albums = match shared.nav.search_albums(&query, 1).await {
+                Ok(albums) => albums,
+                Err(error) => return format!("Album search failed: {error:#}"),
+            };
+            let Some(album) = albums.into_iter().next() else {
+                return format!("No album matching `{query}`.");
+            };
+            let songs = match shared.nav.album_songs(&album.id).await {
+                Ok(songs) => songs,
+                Err(error) => return format!("Loading album failed: {error:#}"),
+            };
+            (
+                songs,
+                format!(
+                    "album **{}** — {} ({} tracks)",
+                    album.name, album.artist, album.song_count
+                ),
+            )
+        }
+        "artist" => {
+            let artists = match shared.nav.search_artists(&query, 1).await {
+                Ok(artists) => artists,
+                Err(error) => return format!("Artist search failed: {error:#}"),
+            };
+            let mut songs = Vec::new();
+            let mut name = query.clone();
+            if let Some(artist) = artists.into_iter().next() {
+                name = artist.name.clone();
+                match shared.nav.artist_albums(&artist.id).await {
+                    Ok(albums) => {
+                        for album in albums {
+                            if songs.len() >= count as usize {
+                                break;
+                            }
+                            match shared.nav.album_songs(&album.id).await {
+                                Ok(mut tracks) => songs.append(&mut tracks),
+                                Err(error) => {
+                                    tracing::warn!(album = %album.name, "album load failed: {error:#}");
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => tracing::warn!("artist albums failed: {error:#}"),
+                }
+            }
+            if songs.is_empty() {
+                songs = match shared.nav.top_songs(&query, count).await {
+                    Ok(songs) if !songs.is_empty() => songs,
+                    _ => match shared.nav.search_songs(&query, count).await {
+                        Ok(songs) => songs,
+                        Err(error) => return format!("Search failed: {error:#}"),
+                    },
+                };
+            }
+            songs.truncate(count as usize);
+            (songs, format!("artist **{name}**"))
+        }
+        _ => {
+            let songs = match shared.nav.search_songs(&query, count).await {
+                Ok(songs) => songs,
+                Err(error) => return format!("Search failed: {error:#}"),
+            };
+            (songs, format!("`{query}`"))
+        }
+    };
+
+    let songs: Vec<_> = songs
+        .into_iter()
+        .filter(|song| !song.id.is_empty())
+        .take(50)
+        .collect();
+    if songs.is_empty() {
+        return format!("Nothing in the library matches `{query}`.");
+    }
+
+    let call = match connected_call(ctx, target.guild).await {
+        Ok(call) => call,
+        Err(error) => return format!("Voice call missing: {error:#}"),
+    };
+
+    {
+        let mirror = shared.mirror_for(target.guild).await;
+        let mut state = mirror.lock().await;
+        stop_track(&mut state);
+        state.mode = Mode::Manual;
+        state.manual_paused = false;
+        state.song_id = None;
+        state.last_activity = Some(Instant::now());
+    }
+
+    let http = shared.http.clone();
+    let mut enqueued = 0usize;
+    {
+        let mut call = call.lock().await;
+        call.queue().stop();
+        for song in &songs {
+            let url = match shared.nav.stream_url(&song.id, 0) {
+                Ok(url) => url,
+                Err(error) => return format!("Bad stream URL: {error:#}"),
+            };
+            call.enqueue_input(Input::from(HttpRequest::new(http.clone(), url)))
+                .await;
+            enqueued += 1;
+        }
+    }
+
+    tracing::info!(guild = %target.guild, %query, %kind, enqueued, "manual queue started");
+    if enqueued == 1 {
+        format!(
+            "Playing **{}** — {} — {} ({}, {})",
+            songs[0].title,
+            songs[0].artist,
+            songs[0].album,
+            mmss(songs[0].duration),
+            description
+        )
+    } else {
+        format!("Queued {enqueued} tracks from {description}.")
+    }
+}
+
+async fn command_skip(ctx: &Context, command: &CommandInteraction) -> String {
+    let Some(guild_id) = command.guild_id else {
+        return "Use this in a server.".to_string();
+    };
+    let shared = shared();
+    let mode = shared.mirror_for(guild_id).await.lock().await.mode;
+    if mode == Mode::Mirror {
+        return "Mirroring Feishin — skip there, it follows automatically.".to_string();
+    }
+    let Ok(call) = connected_call(ctx, guild_id).await else {
+        return "Not connected.".to_string();
+    };
+    let queue = call.lock().await.queue().clone();
+    match queue.skip() {
+        Ok(()) => "Skipped.".to_string(),
+        Err(error) => format!("Skip failed: {error}"),
+    }
+}
+
+async fn command_pause(ctx: &Context, command: &CommandInteraction) -> String {
+    let Some(guild_id) = command.guild_id else {
+        return "Use this in a server.".to_string();
+    };
+    let shared = shared();
+    let mirror = shared.mirror_for(guild_id).await;
+    let (mode, paused) = {
+        let state = mirror.lock().await;
+        (state.mode, state.manual_paused)
+    };
+    if mode == Mode::Mirror {
+        return "Mirroring Feishin — pause there, it follows automatically.".to_string();
+    }
+    let Ok(call) = connected_call(ctx, guild_id).await else {
+        return "Not connected.".to_string();
+    };
+    let queue = call.lock().await.queue().clone();
+    if paused {
+        if let Err(error) = queue.resume() {
+            return format!("Resume failed: {error}");
+        }
+        mirror.lock().await.manual_paused = false;
+        "Resumed.".to_string()
+    } else {
+        if let Err(error) = queue.pause() {
+            return format!("Pause failed: {error}");
+        }
+        mirror.lock().await.manual_paused = true;
+        "Paused.".to_string()
+    }
+}
+
+async fn command_stop(ctx: &Context, command: &CommandInteraction) -> String {
+    let Some(guild_id) = command.guild_id else {
+        return "Use this in a server.".to_string();
+    };
+    let Ok(call) = connected_call(ctx, guild_id).await else {
+        return "Not connected.".to_string();
+    };
+    call.lock().await.queue().stop();
+    let mirror = shared().mirror_for(guild_id).await;
+    mirror.lock().await.manual_paused = false;
+    "Stopped.".to_string()
 }
 
 async fn poll_loop(ctx: Context) {
@@ -236,6 +559,10 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
     let force = shared.force_resync.swap(false, Ordering::SeqCst);
 
     for target in targets {
+        let mode = shared.mirror_for(target.guild).await.lock().await.mode;
+        if mode == Mode::Manual {
+            continue;
+        }
         let result = match &desired {
             Some(entry) if !entry.id.is_empty() => {
                 if !ensure_connected(ctx, target).await? {
@@ -374,6 +701,10 @@ async fn start_track(
     entry: &Entry,
     offset_ms: u64,
 ) -> Result<()> {
+    // A concurrent /play must win over the poller.
+    if shared.mirror_for(target.guild).await.lock().await.mode == Mode::Manual {
+        return Ok(());
+    }
     let call = connected_call(ctx, target.guild).await?;
     let url = shared.nav.stream_url(&entry.id, offset_ms / 1000)?;
     let input = Input::from(HttpRequest::new(shared.http.clone(), url));

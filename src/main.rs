@@ -16,11 +16,37 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    if std::env::args().any(|arg| arg == "--check") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--check") {
         return check().await;
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--search") {
+        return search(args.get(index + 1).map(String::as_str).unwrap_or_default()).await;
     }
 
     bot::run().await
+}
+
+/// Print library matches, without Discord.
+async fn search(query: &str) -> Result<()> {
+    let cfg = Config::from_env(false)?;
+    let nav = navidrome::Navidrome::new(&cfg)?;
+    let songs = nav.search_songs(query, 10).await?;
+    if songs.is_empty() {
+        println!("no songs matching {query:?}");
+        return Ok(());
+    }
+    for song in songs {
+        println!(
+            "{:>4}  {} — {}  [{}]  id={}",
+            format!("{}:{:02}", song.duration / 60, song.duration % 60),
+            song.artist,
+            song.title,
+            song.album,
+            song.id
+        );
+    }
+    Ok(())
 }
 
 /// Validate credentials and show what the bot would mirror, without Discord.

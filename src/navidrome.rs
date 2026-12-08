@@ -65,6 +65,68 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct Song {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Album {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default, rename = "songCount")]
+    pub song_count: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Artist {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtistDetail {
+    #[serde(default, deserialize_with = "one_or_many")]
+    album: Vec<Album>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResult {
+    #[serde(default, deserialize_with = "one_or_many")]
+    song: Vec<Song>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    album: Vec<Album>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    artist: Vec<Artist>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlbumDetail {
+    #[serde(default, deserialize_with = "one_or_many")]
+    song: Vec<Song>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TopSongs {
+    #[serde(default, deserialize_with = "one_or_many")]
+    song: Vec<Song>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Envelope {
     #[serde(rename = "subsonic-response")]
@@ -87,6 +149,14 @@ struct Response {
     now_playing: Option<NowPlaying>,
     #[serde(default, rename = "openSubsonicExtensions")]
     extensions: Vec<Extension>,
+    #[serde(default, rename = "searchResult3")]
+    search_result: Option<SearchResult>,
+    #[serde(default)]
+    album: Option<AlbumDetail>,
+    #[serde(default, rename = "topSongs")]
+    top_songs: Option<TopSongs>,
+    #[serde(default)]
+    artist: Option<ArtistDetail>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,9 +179,10 @@ struct NowPlaying {
     entry: Vec<Entry>,
 }
 
-fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<Entry>, D::Error>
+fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let value = Value::deserialize(deserializer)?;
     match value {
@@ -150,9 +221,9 @@ impl Navidrome {
     }
 
     pub async fn ping(&self) -> Result<ServerInfo> {
-        let response = self.get("ping").await?;
+        let response = self.get("ping", &[]).await?;
         // Capabilities live on their own endpoint, not in `ping`.
-        let extensions = self.get("getOpenSubsonicExtensions").await?.extensions;
+        let extensions = self.get("getOpenSubsonicExtensions", &[]).await?.extensions;
         Ok(ServerInfo {
             kind: response.kind,
             server_version: response.server_version,
@@ -162,7 +233,7 @@ impl Navidrome {
     }
 
     pub async fn now_playing(&self) -> Result<Vec<Entry>> {
-        let response = self.get("getNowPlaying").await?;
+        let response = self.get("getNowPlaying", &[]).await?;
         Ok(response.now_playing.map(|n| n.entry).unwrap_or_default())
     }
 
@@ -178,6 +249,79 @@ impl Navidrome {
         }
         entries.retain(|e| e.play_state() != PlayState::Stopped);
         entries.into_iter().min_by_key(|e| e.minutes_ago)
+    }
+
+    pub async fn search_songs(&self, query: &str, limit: u32) -> Result<Vec<Song>> {
+        let response = self
+            .get(
+                "search3",
+                &[
+                    ("query", query.to_string()),
+                    ("songCount", limit.to_string()),
+                    ("songOffset", "0".to_string()),
+                    ("albumCount", "0".to_string()),
+                    ("artistCount", "0".to_string()),
+                ],
+            )
+            .await?;
+        Ok(response.search_result.map(|r| r.song).unwrap_or_default())
+    }
+
+    pub async fn search_albums(&self, query: &str, limit: u32) -> Result<Vec<Album>> {
+        let response = self
+            .get(
+                "search3",
+                &[
+                    ("query", query.to_string()),
+                    ("songCount", "0".to_string()),
+                    ("albumCount", limit.to_string()),
+                    ("artistCount", "0".to_string()),
+                ],
+            )
+            .await?;
+        Ok(response.search_result.map(|r| r.album).unwrap_or_default())
+    }
+
+    pub async fn search_artists(&self, query: &str, limit: u32) -> Result<Vec<Artist>> {
+        let response = self
+            .get(
+                "search3",
+                &[
+                    ("query", query.to_string()),
+                    ("songCount", "0".to_string()),
+                    ("albumCount", "0".to_string()),
+                    ("artistCount", limit.to_string()),
+                ],
+            )
+            .await?;
+        Ok(response.search_result.map(|r| r.artist).unwrap_or_default())
+    }
+
+    pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
+        let response = self
+            .get("getArtist", &[("id", artist_id.to_string())])
+            .await?;
+        Ok(response
+            .artist
+            .map(|artist| artist.album)
+            .unwrap_or_default())
+    }
+
+    pub async fn album_songs(&self, album_id: &str) -> Result<Vec<Song>> {
+        let response = self
+            .get("getAlbum", &[("id", album_id.to_string())])
+            .await?;
+        Ok(response.album.map(|album| album.song).unwrap_or_default())
+    }
+
+    pub async fn top_songs(&self, artist: &str, limit: u32) -> Result<Vec<Song>> {
+        let response = self
+            .get(
+                "getTopSongs",
+                &[("artist", artist.to_string()), ("count", limit.to_string())],
+            )
+            .await?;
+        Ok(response.top_songs.map(|top| top.song).unwrap_or_default())
     }
 
     /// Subsonic stream URL for a song, starting at `offset_secs`.
@@ -223,12 +367,13 @@ impl Navidrome {
         url
     }
 
-    async fn get(&self, endpoint: &str) -> Result<Response> {
+    async fn get(&self, endpoint: &str, extra: &[(&str, String)]) -> Result<Response> {
         let mut params: Vec<(&str, String)> = vec![
             ("v", API_VERSION.to_string()),
             ("c", CLIENT_NAME.to_string()),
             ("f", "json".to_string()),
         ];
+        params.extend(extra.iter().cloned());
         match &self.api_key {
             Some(key) => params.push(("apiKey", key.clone())),
             None => {
@@ -334,6 +479,35 @@ mod tests {
         assert_eq!(entries[0].play_state(), PlayState::Playing);
         assert_eq!(entries[0].position_ms, 181_871);
         assert!(entries[0].state.is_some());
+    }
+
+    #[test]
+    fn parses_search_result() {
+        let json = r#"{
+            "subsonic-response": {
+                "status": "ok",
+                "searchResult3": {
+                    "song": [{
+                        "id": "s1",
+                        "title": "Bad Bones",
+                        "artist": "Karetus",
+                        "album": "Piñata",
+                        "duration": 193
+                    }],
+                    "album": [{
+                        "id": "a1",
+                        "name": "Piñata",
+                        "artist": "Karetus",
+                        "songCount": 12
+                    }]
+                }
+            }
+        }"#;
+        let envelope: Envelope = serde_json::from_str(json).unwrap();
+        let result = envelope.response.search_result.unwrap();
+        assert_eq!(result.song[0].title, "Bad Bones");
+        assert_eq!(result.song[0].duration, 193);
+        assert_eq!(result.album[0].song_count, 12);
     }
 
     #[test]
