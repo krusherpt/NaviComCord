@@ -6,6 +6,7 @@ use serenity::all::*;
 use songbird::input::{HttpRequest, Input};
 use songbird::tracks::TrackHandle;
 use songbird::{Call, SerenityInit};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,15 +18,21 @@ pub fn shared() -> &'static Arc<Shared> {
     SHARED.get().expect("shared state initialized")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub guild: GuildId,
+    pub channel: ChannelId,
+}
+
 pub struct Shared {
     pub cfg: Config,
     pub nav: Navidrome,
     pub http: reqwest::Client,
-    pub state: Mutex<Mirror>,
-    pub channel_id: Mutex<Option<ChannelId>>,
+    pub targets: Mutex<Vec<Target>>,
+    pub states: Mutex<HashMap<GuildId, Arc<Mutex<Mirror>>>>,
     pub active: AtomicBool,
     pub force_resync: AtomicBool,
-    joining: AtomicBool,
+    joining: Mutex<HashSet<GuildId>>,
     poller_started: AtomicBool,
 }
 
@@ -34,16 +41,24 @@ impl Shared {
         let nav = Navidrome::new(&cfg)?;
         let http = nav.http();
         Ok(Self {
-            channel_id: Mutex::new(cfg.voice_channel_id.map(ChannelId::new)),
-            active: AtomicBool::new(cfg.voice_channel_id.is_some()),
+            active: AtomicBool::new(false),
             force_resync: AtomicBool::new(false),
-            joining: AtomicBool::new(false),
+            joining: Mutex::new(HashSet::new()),
             poller_started: AtomicBool::new(false),
             cfg,
             nav,
             http,
-            state: Mutex::new(Mirror::default()),
+            targets: Mutex::new(Vec::new()),
+            states: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub async fn mirror_for(&self, guild: GuildId) -> Arc<Mutex<Mirror>> {
+        let mut states = self.states.lock().await;
+        states
+            .entry(guild)
+            .or_insert_with(|| Arc::new(Mutex::new(Mirror::default())))
+            .clone()
     }
 }
 
@@ -76,37 +91,28 @@ impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         tracing::info!(bot = %ready.user.name, "connected to Discord");
 
-        let shared = shared().clone();
-        let command = json!([{
-            "name": "navicomcord",
-            "description": "Mirror this Navidrome player's playback into a voice channel",
-            "dm_permission": false,
-            "options": [{
-                "type": 3,
-                "name": "action",
-                "description": "join, leave, status or resync",
-                "required": true,
-                "choices": [
-                    {"name": "join", "value": "join"},
-                    {"name": "leave", "value": "leave"},
-                    {"name": "status", "value": "status"},
-                    {"name": "resync", "value": "resync"}
-                ]
-            }]
-        }]);
-
-        let result = match shared.cfg.guild_id {
-            Some(id) => {
-                ctx.http
-                    .create_guild_commands(GuildId::new(id), &command)
-                    .await
+        let commands = json!([
+            {
+                "name": "joinme",
+                "description": "Join my voice channel and mirror my Navidrome playback",
+                "dm_permission": false,
+                "contexts": [0]
+            },
+            {
+                "name": "leave",
+                "description": "Stop mirroring and leave the voice channel",
+                "dm_permission": false,
+                "contexts": [0]
             }
-            None => ctx.http.create_global_commands(&command).await,
-        };
-        if let Err(error) = result {
-            tracing::warn!("command registration failed: {error}");
+        ]);
+
+        for guild in &ready.guilds {
+            if let Err(error) = ctx.http.create_guild_commands(guild.id, &commands).await {
+                tracing::warn!(guild = %guild.id, "command registration failed: {error}");
+            }
         }
 
+        let shared = shared().clone();
         if shared
             .poller_started
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -114,44 +120,17 @@ impl EventHandler for Handler {
         {
             tokio::spawn(poll_loop(ctx.clone()));
         }
-
-        if shared.active.load(Ordering::SeqCst) {
-            let channel = *shared.channel_id.lock().await;
-            if let (Some(guild), Some(channel)) = (shared.cfg.guild_id, channel) {
-                tokio::spawn(async move {
-                    if let Err(error) = ensure_connected(&ctx, GuildId::new(guild), channel).await {
-                        tracing::warn!("auto-join failed: {error:#}");
-                    }
-                });
-            }
-        }
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         let Interaction::Command(command) = interaction else {
             return;
         };
-        if command.data.name != "navicomcord" {
-            return;
-        }
 
-        let action = command
-            .data
-            .options
-            .iter()
-            .find(|option| option.name == "action")
-            .and_then(|option| match &option.value {
-                CommandDataOptionValue::String(value) => Some(value.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        let reply = match action.as_str() {
-            "join" => command_join(&ctx, &command).await,
+        let reply = match command.data.name.as_str() {
+            "joinme" => command_joinme(&ctx, &command).await,
             "leave" => command_leave(&ctx, &command).await,
-            "status" => command_status().await,
-            "resync" => command_resync().await,
-            other => format!("unknown action `{other}`"),
+            _ => return,
         };
 
         let response = CreateInteractionResponse::Message(
@@ -165,7 +144,7 @@ impl EventHandler for Handler {
     }
 }
 
-async fn command_join(ctx: &Context, command: &CommandInteraction) -> String {
+async fn command_joinme(ctx: &Context, command: &CommandInteraction) -> String {
     let Some(guild_id) = command.guild_id else {
         return "Use this in a server.".to_string();
     };
@@ -180,12 +159,27 @@ async fn command_join(ctx: &Context, command: &CommandInteraction) -> String {
     };
 
     let shared = shared();
-    *shared.channel_id.lock().await = Some(channel);
-    shared.active.store(true, Ordering::SeqCst);
+    {
+        let mut targets = shared.targets.lock().await;
+        targets.retain(|target| target.guild != guild_id);
+        targets.push(Target {
+            guild: guild_id,
+            channel,
+        });
+        shared.active.store(true, Ordering::SeqCst);
+    }
 
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        if let Err(error) = ensure_connected(&ctx, guild_id, channel).await {
+        if let Err(error) = ensure_connected(
+            &ctx,
+            Target {
+                guild: guild_id,
+                channel,
+            },
+        )
+        .await
+        {
             tracing::warn!("join failed: {error:#}");
         }
     });
@@ -201,63 +195,21 @@ async fn command_leave(ctx: &Context, command: &CommandInteraction) -> String {
         return "Use this in a server.".to_string();
     };
     let shared = shared();
-    shared.active.store(false, Ordering::SeqCst);
     {
-        let mut state = shared.state.lock().await;
+        let mut targets = shared.targets.lock().await;
+        targets.retain(|target| target.guild != guild_id);
+        shared.active.store(!targets.is_empty(), Ordering::SeqCst);
+    }
+    shared.joining.lock().await.remove(&guild_id);
+    {
+        let mirror = shared.mirror_for(guild_id).await;
+        let mut state = mirror.lock().await;
         stop_track(&mut state);
     }
     if let Err(error) = leave_voice(ctx, guild_id).await {
         return format!("Left, but the voice disconnect failed: {error:#}");
     }
     "Left the voice channel. `/navicomcord action:join` resumes mirroring.".to_string()
-}
-
-async fn command_status() -> String {
-    let shared = shared();
-    let (song, artist, title, base, paused, handle, error) = {
-        let state = shared.state.lock().await;
-        (
-            state.song_id.clone(),
-            state.artist.clone(),
-            state.title.clone(),
-            state.base_ms,
-            state.paused,
-            state.handle.clone(),
-            state.last_error.clone(),
-        )
-    };
-
-    let Some(_) = song else {
-        return match error {
-            Some(error) => format!("Nothing playing. Last error: {error}"),
-            None => "Nothing playing.".to_string(),
-        };
-    };
-
-    let position = match handle {
-        Some(handle) => match handle.get_info().await {
-            Ok(info) => format!(
-                "{:.1}s",
-                (base + info.position.as_millis() as i64) as f64 / 1000.0
-            ),
-            Err(_) => "unknown".to_string(),
-        },
-        None => "unknown".to_string(),
-    };
-
-    format!(
-        "`{} - {}` at {}{} (sync lead {} ms)",
-        artist,
-        title,
-        position,
-        if paused { " (paused)" } else { "" },
-        shared.cfg.sync_lead_ms
-    )
-}
-
-async fn command_resync() -> String {
-    shared().force_resync.store(true, Ordering::SeqCst);
-    "Resyncing to the source position on the next poll.".to_string()
 }
 
 async fn poll_loop(ctx: Context) {
@@ -273,63 +225,71 @@ async fn poll_loop(ctx: Context) {
         if let Err(error) = tick(&ctx, &shared).await {
             let message = format!("{error:#}");
             tracing::warn!("poll failed: {message}");
-            shared.state.lock().await.last_error = Some(message);
         }
     }
 }
 
 async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
-    let Some(guild_id) = shared.cfg.guild_id else {
-        return Ok(());
-    };
-    let guild_id = GuildId::new(guild_id);
-    let Some(channel) = *shared.channel_id.lock().await else {
-        return Ok(());
-    };
-
     let entries = shared.nav.now_playing().await?;
     let desired = shared.nav.pick(entries);
-
-    let Some(entry) = desired else {
-        let mut state = shared.state.lock().await;
-        stop_track(&mut state);
-        let idle = state
-            .last_activity
-            .map(|last| last.elapsed().as_secs() > shared.cfg.idle_leave_secs)
-            .unwrap_or(false);
-        drop(state);
-        if idle {
-            tracing::info!("nothing playing, leaving voice after idle timeout");
-            leave_voice(ctx, guild_id).await?;
-            shared.state.lock().await.last_activity = None;
-        }
-        return Ok(());
-    };
-
-    if entry.id.is_empty() {
-        return Ok(());
-    }
-
-    if !ensure_connected(ctx, guild_id, channel).await? {
-        return Ok(());
-    }
-
+    let targets = shared.targets.lock().await.clone();
     let force = shared.force_resync.swap(false, Ordering::SeqCst);
-    let (current_song, has_handle) = {
-        let state = shared.state.lock().await;
-        (state.song_id.clone(), state.handle.is_some())
+
+    for target in targets {
+        let result = match &desired {
+            Some(entry) if !entry.id.is_empty() => {
+                if !ensure_connected(ctx, target).await? {
+                    continue;
+                }
+                apply_entry(ctx, shared, target, entry, force).await
+            }
+            _ => idle_or_stop(ctx, shared, target).await,
+        };
+        if let Err(error) = result {
+            tracing::warn!(guild = %target.guild, "target failed: {error:#}");
+            shared
+                .mirror_for(target.guild)
+                .await
+                .lock()
+                .await
+                .last_error = Some(format!("{error:#}"));
+        }
+    }
+    Ok(())
+}
+
+async fn apply_entry(
+    ctx: &Context,
+    shared: &Shared,
+    target: Target,
+    entry: &Entry,
+    force: bool,
+) -> Result<()> {
+    let mirror = shared.mirror_for(target.guild).await;
+    let (current_song, has_handle, paused, base) = {
+        let state = mirror.lock().await;
+        (
+            state.song_id.clone(),
+            state.handle.is_some(),
+            state.paused,
+            state.base_ms,
+        )
     };
 
     let song_changed = current_song.as_deref() != Some(entry.id.as_str());
     if song_changed || !has_handle || force {
-        let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-        start_track(ctx, shared, guild_id, &entry, offset).await?;
-        return Ok(());
+        let offset = start_offset_ms(entry, shared.cfg.sync_lead_ms);
+        return start_track(ctx, shared, target, entry, offset).await;
     }
 
     match entry.play_state() {
+        PlayState::Stopped => {
+            let mut state = mirror.lock().await;
+            stop_track(&mut state);
+            Ok(())
+        }
         PlayState::Paused => {
-            let mut state = shared.state.lock().await;
+            let mut state = mirror.lock().await;
             if let Some(handle) = &state.handle {
                 let _ = handle.pause();
             }
@@ -338,76 +298,83 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
             Ok(())
         }
         PlayState::Playing => {
-            let (handle, base, was_paused) = {
-                let state = shared.state.lock().await;
-                (state.handle.clone(), state.base_ms, state.paused)
-            };
-            let Some(handle) = handle else {
-                let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-                return start_track(ctx, shared, guild_id, &entry, offset).await;
+            let Some(handle) = mirror.lock().await.handle.clone() else {
+                let offset = start_offset_ms(entry, shared.cfg.sync_lead_ms);
+                return start_track(ctx, shared, target, entry, offset).await;
             };
 
-            if was_paused {
+            if paused {
                 let _ = handle.play();
-                shared.state.lock().await.paused = false;
+                mirror.lock().await.paused = false;
             }
 
-            let target = entry.position_ms as i64 + shared.cfg.sync_lead_ms;
+            let target_ms = entry.position_ms as i64 + shared.cfg.sync_lead_ms;
             match handle.get_info().await {
                 Ok(info) => {
                     let actual = base + info.position.as_millis() as i64;
                     tracing::debug!(
+                        guild = %target.guild,
                         actual_ms = actual,
-                        target_ms = target,
-                        drift_ms = actual - target,
+                        target_ms,
+                        drift_ms = actual - target_ms,
                         "sync check"
                     );
-                    if (actual - target).abs() > shared.cfg.resync_threshold_ms {
+                    if (actual - target_ms).abs() > shared.cfg.resync_threshold_ms {
                         tracing::info!(
-                            drift_ms = actual - target,
+                            guild = %target.guild,
+                            drift_ms = actual - target_ms,
                             title = %entry.title,
                             "stream drifted, restarting at source position"
                         );
-                        let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-                        start_track(ctx, shared, guild_id, &entry, offset).await?;
+                        let offset = start_offset_ms(entry, shared.cfg.sync_lead_ms);
+                        return start_track(ctx, shared, target, entry, offset).await;
                     }
                 }
                 Err(_) => {
-                    // The track ended: if the source is also at the end, wait
-                    // for the next entry instead of restarting a dead song.
                     let remaining = entry
                         .duration
                         .saturating_mul(1000)
                         .saturating_sub(entry.position_ms);
                     if remaining > 2000 {
-                        let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-                        start_track(ctx, shared, guild_id, &entry, offset).await?;
-                    } else {
-                        let mut state = shared.state.lock().await;
-                        stop_track(&mut state);
+                        let offset = start_offset_ms(entry, shared.cfg.sync_lead_ms);
+                        return start_track(ctx, shared, target, entry, offset).await;
                     }
+                    let mut state = mirror.lock().await;
+                    stop_track(&mut state);
                 }
             }
-            shared.state.lock().await.last_activity = Some(Instant::now());
-            Ok(())
-        }
-        PlayState::Stopped => {
-            let mut state = shared.state.lock().await;
-            stop_track(&mut state);
+            mirror.lock().await.last_activity = Some(Instant::now());
             Ok(())
         }
     }
 }
 
+async fn idle_or_stop(ctx: &Context, shared: &Shared, target: Target) -> Result<()> {
+    let mirror = shared.mirror_for(target.guild).await;
+    let idle = {
+        let mut state = mirror.lock().await;
+        stop_track(&mut state);
+        state
+            .last_activity
+            .map(|last| last.elapsed().as_secs() > shared.cfg.idle_leave_secs)
+            .unwrap_or(false)
+    };
+    if idle {
+        tracing::info!(guild = %target.guild, "nothing playing, leaving voice after idle timeout");
+        leave_voice(ctx, target.guild).await?;
+        mirror.lock().await.last_activity = None;
+    }
+    Ok(())
+}
+
 async fn start_track(
     ctx: &Context,
     shared: &Shared,
-    guild_id: GuildId,
+    target: Target,
     entry: &Entry,
     offset_ms: u64,
 ) -> Result<()> {
-    let call = connected_call(ctx, guild_id).await?;
-
+    let call = connected_call(ctx, target.guild).await?;
     let url = shared.nav.stream_url(&entry.id, offset_ms / 1000)?;
     let input = Input::from(HttpRequest::new(shared.http.clone(), url));
 
@@ -420,7 +387,8 @@ async fn start_track(
         let _ = handle.pause();
     }
 
-    let mut state = shared.state.lock().await;
+    let mirror = shared.mirror_for(target.guild).await;
+    let mut state = mirror.lock().await;
     state.song_id = Some(entry.id.clone());
     state.title = entry.title.clone();
     state.artist = entry.artist.clone();
@@ -432,6 +400,7 @@ async fn start_track(
     drop(state);
 
     tracing::info!(
+        guild = %target.guild,
         title = %entry.title,
         artist = %entry.artist,
         offset_ms,
@@ -450,17 +419,17 @@ fn stop_track(state: &mut Mirror) {
     state.artist.clear();
 }
 
-async fn ensure_connected(ctx: &Context, guild_id: GuildId, channel: ChannelId) -> Result<bool> {
+async fn ensure_connected(ctx: &Context, target: Target) -> Result<bool> {
     let shared = shared();
     let manager = songbird::serenity::get(ctx)
         .await
         .ok_or_else(|| anyhow!("songbird manager missing"))?;
 
-    if let Some(call) = manager.get(guild_id) {
+    if let Some(call) = manager.get(target.guild) {
         let connected = {
             let call = call.lock().await;
             call.current_channel()
-                .is_some_and(|current| current.0.get() == channel.get())
+                .is_some_and(|current| current.0.get() == target.channel.get())
                 && call.current_connection().is_some()
         };
         if connected {
@@ -468,21 +437,21 @@ async fn ensure_connected(ctx: &Context, guild_id: GuildId, channel: ChannelId) 
         }
     }
 
-    // A join is already in flight. songbird cancels an in-progress join when a
-    // second one arrives, so never issue a concurrent join.
-    if shared.joining.swap(true, Ordering::SeqCst) {
+    // songbird cancels an in-progress join when a second one arrives, so never
+    // issue a concurrent join for the same guild.
+    if !shared.joining.lock().await.insert(target.guild) {
         return Ok(false);
     }
 
-    let result = manager.join(guild_id, channel).await;
-    shared.joining.store(false, Ordering::SeqCst);
+    let result = manager.join(target.guild, target.channel).await;
+    shared.joining.lock().await.remove(&target.guild);
     match result {
         Ok(_) => {
-            tracing::info!(%channel, "joined voice channel");
+            tracing::info!(guild = %target.guild, channel = %target.channel, "joined voice channel");
             Ok(true)
         }
         Err(error) => {
-            tracing::warn!("voice join failed: {error:?}");
+            tracing::warn!(guild = %target.guild, "voice join failed: {error:?}");
             Ok(false)
         }
     }

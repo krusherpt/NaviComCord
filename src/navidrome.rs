@@ -275,8 +275,6 @@ mod tests {
     fn config() -> Config {
         Config {
             discord_token: String::new(),
-            guild_id: None,
-            voice_channel_id: None,
             navidrome_url: "https://music.example.org".to_string(),
             navidrome_user: Some("user".to_string()),
             navidrome_password: Some("pass".to_string()),

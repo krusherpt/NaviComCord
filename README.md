@@ -55,9 +55,6 @@ external `ffmpeg` is needed. Navidrome transcodes to `STREAM_FORMAT` server-side
    https://discord.com/api/oauth2/authorize?client_id=YOUR_APP_ID&permissions=3145728&scope=bot%20applications.commands
    ```
 
-4. Enable **Settings → Advanced → Developer Mode**, then copy the guild ID and
-   the voice channel ID (`DISCORD_GUILD_ID`, `DISCORD_VOICE_CHANNEL_ID`).
-
 > The invite must include the **`bot`** scope. Opening the app from the
 > applications list with only `applications.commands` registers the commands but
 > does not add the bot user, so voice joins fail with a gateway timeout.
@@ -69,8 +66,6 @@ Copy `.env.example` to `.env`:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `DISCORD_TOKEN` | — | Bot token (required) |
-| `DISCORD_GUILD_ID` | — | Guild for instant slash-command registration and auto-join |
-| `DISCORD_VOICE_CHANNEL_ID` | — | Auto-join this channel at startup |
 | `NAVIDROME_URL` | — | Base URL, e.g. `https://navidrome.example.com` |
 | `NAVIDROME_API_KEY` | — | Preferred: player API key from the Navidrome UI |
 | `NAVIDROME_USER` / `NAVIDROME_PASSWORD` | — | Used when no API key is set |
@@ -92,21 +87,15 @@ cargo run --release -- --check
 cargo run --release
 ```
 
-Then either set `DISCORD_VOICE_CHANNEL_ID` for auto-join, or join a voice channel
-and run:
+Join a voice channel and run:
 
 ```
-/navicomcord action:join
+/joinme
 ```
 
-Commands (ephemeral responses):
-
-| Action | Effect |
-| --- | --- |
-| `join` | Join the voice channel you are currently in and start mirroring |
-| `leave` | Stop mirroring and disconnect |
-| `status` | Show the current track, local position and pause state |
-| `resync` | Force a restart at the source position on the next poll |
+The bot joins that channel and mirrors the followed player. `/leave` stops it.
+`/joinme` works per guild, so one process can mirror into several servers at
+once; each guild has its own player state and drift correction.
 
 ## systemd (user service)
 
@@ -118,9 +107,9 @@ systemctl --user enable --now navicomcord
 
 ## Troubleshooting
 
-- `gateway response from Discord timed out`: the bot is not a member of
-  `DISCORD_GUILD_ID` (or cannot see the channel). Check `GET /users/@me/guilds`
-  with its token and re-invite with the `bot` scope.
+- `gateway response from Discord timed out`: the bot is not a member of the
+  guild, or cannot see the channel. Check `GET /users/@me/guilds` with its token
+  and re-invite with the `bot` scope.
 - No audio, but the join succeeds: check `STREAM_FORMAT` against the server's
   transcoding support; `mp3` is the safest.
 

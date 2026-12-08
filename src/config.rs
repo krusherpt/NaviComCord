@@ -5,8 +5,6 @@ use std::str::FromStr;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub discord_token: String,
-    pub guild_id: Option<u64>,
-    pub voice_channel_id: Option<u64>,
     pub navidrome_url: String,
     pub navidrome_user: Option<String>,
     pub navidrome_password: Option<String>,
@@ -48,21 +46,13 @@ impl Config {
             bail!("set NAVIDROME_API_KEY, or NAVIDROME_USER and NAVIDROME_PASSWORD");
         }
 
-        let player_name = opt("NAVIDROME_PLAYER_NAME").or_else(|| Some("Feishin".to_string()));
-
         Ok(Self {
             discord_token,
-            guild_id: opt("DISCORD_GUILD_ID")
-                .map(|v| num(&v, "DISCORD_GUILD_ID"))
-                .transpose()?,
-            voice_channel_id: opt("DISCORD_VOICE_CHANNEL_ID")
-                .map(|v| num(&v, "DISCORD_VOICE_CHANNEL_ID"))
-                .transpose()?,
             navidrome_url,
             navidrome_user,
             navidrome_password,
             navidrome_api_key,
-            player_name,
+            player_name: opt("NAVIDROME_PLAYER_NAME").or_else(|| Some("Feishin".to_string())),
             poll_interval_ms: opt("POLL_INTERVAL_MS")
                 .map(|v| num(&v, "POLL_INTERVAL_MS"))
                 .transpose()?
