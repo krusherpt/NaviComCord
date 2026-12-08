@@ -37,8 +37,6 @@ pub struct Entry {
     pub artist: String,
     #[serde(default)]
     pub duration: u64,
-    #[serde(default, rename = "coverArt")]
-    pub cover_art: Option<String>,
     #[serde(default, rename = "positionMs")]
     pub position_ms: u64,
     #[serde(default)]
@@ -79,8 +77,6 @@ pub struct Song {
     pub album: String,
     #[serde(default)]
     pub duration: u64,
-    #[serde(default, rename = "coverArt")]
-    pub cover_art: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -363,29 +359,6 @@ impl Navidrome {
         Ok(response.top_songs.map(|top| top.song).unwrap_or_default())
     }
 
-    pub async fn cover_art(&self, id: &str) -> Result<Vec<u8>> {
-        let mut params: Vec<(&str, String)> = vec![
-            ("v", API_VERSION.to_string()),
-            ("c", CLIENT_NAME.to_string()),
-            ("id", id.to_string()),
-            ("size", "500".to_string()),
-        ];
-        params.extend(self.auth_params());
-
-        let response = self
-            .client
-            .get(format!("{}/rest/getCoverArt", self.base))
-            .query(&params)
-            .send()
-            .await
-            .context("GET getCoverArt")?;
-        let status = response.status();
-        if !status.is_success() {
-            bail!("Navidrome getCoverArt returned HTTP {status}");
-        }
-        Ok(response.bytes().await.context("read cover art")?.to_vec())
-    }
-
     /// Subsonic stream URL for a song, starting at `offset_secs`.
     pub fn stream_url(&self, id: &str, offset_secs: u64) -> Result<String> {
         let mut url =
@@ -506,7 +479,6 @@ mod tests {
             title: id.to_string(),
             artist: String::new(),
             duration: 200,
-            cover_art: None,
             position_ms: 0,
             state: Some(state.to_string()),
             player_name: Some(player.to_string()),

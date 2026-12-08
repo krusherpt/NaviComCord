@@ -75,7 +75,6 @@ pub enum Mode {
 pub struct TrackInfo {
     pub title: String,
     pub artist: String,
-    pub cover_art: Option<String>,
 }
 
 #[derive(Default)]
@@ -92,8 +91,6 @@ pub struct Mirror {
     pub manual_song: Option<String>,
     pub manual_was_paused: bool,
     pub manual_tracks: HashMap<String, TrackInfo>,
-    pub np_key: Option<String>,
-    pub np_message: Option<MessageId>,
     pub last_activity: Option<Instant>,
     pub last_error: Option<String>,
 }
@@ -250,16 +247,6 @@ fn truncate_chars(value: &str, max: usize) -> String {
 
 fn truncate_choice(value: &str) -> String {
     truncate_chars(value, 100)
-}
-
-fn image_ext(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG") {
-        "png"
-    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else {
-        "jpg"
-    }
 }
 
 async fn handle_autocomplete(ctx: &Context, command: &CommandInteraction) {
@@ -609,7 +596,6 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
         state.manual_paused = false;
         state.song_id = None;
         state.manual_tracks.clear();
-        state.np_key = None;
         state.manual_song = feishin.as_ref().map(|entry| entry.id.clone());
         state.manual_was_paused = feishin
             .as_ref()
@@ -637,7 +623,6 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
                 TrackInfo {
                     title: song.title.clone(),
                     artist: song.artist.clone(),
-                    cover_art: song.cover_art.clone(),
                 },
             ));
             enqueued += 1;
@@ -647,7 +632,6 @@ async fn command_play(ctx: &Context, command: &CommandInteraction) -> String {
         let mirror = shared.mirror_for(target.guild).await;
         let mut state = mirror.lock().await;
         state.manual_tracks.clear();
-        state.np_key = None;
         for (uuid, info) in queued {
             state.manual_tracks.insert(uuid, info);
         }
@@ -803,16 +787,7 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
                     let info = mirror.lock().await.manual_tracks.get(&uuid).cloned();
                     if let Some(info) = info {
                         let key = format!("q:{uuid}");
-                        update_now_playing(
-                            ctx,
-                            shared,
-                            target,
-                            &mirror,
-                            &key,
-                            &info,
-                            !activity_owner,
-                        )
-                        .await;
+                        update_now_playing(ctx, shared, &key, &info, !activity_owner).await;
                         activity_owner = true;
                         any_track = true;
                     }
@@ -829,11 +804,9 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
                     let info = TrackInfo {
                         title: entry.title.clone(),
                         artist: entry.artist.clone(),
-                        cover_art: entry.cover_art.clone(),
                     };
                     let key = format!("m:{}", entry.id);
-                    update_now_playing(ctx, shared, target, &mirror, &key, &info, !activity_owner)
-                        .await;
+                    update_now_playing(ctx, shared, &key, &info, !activity_owner).await;
                     activity_owner = true;
                     any_track = true;
                 }
@@ -873,64 +846,15 @@ async fn set_activity(ctx: &Context, shared: &Shared, key: &str, name: Option<St
 async fn update_now_playing(
     ctx: &Context,
     shared: &Shared,
-    target: Target,
-    mirror: &Arc<Mutex<Mirror>>,
     key: &str,
     info: &TrackInfo,
     update_activity: bool,
 ) {
-    if mirror.lock().await.np_key.as_deref() == Some(key) {
+    if !update_activity {
         return;
     }
-
-    if update_activity {
-        let label = format!("{} — {}", info.title, info.artist);
-        set_activity(ctx, shared, key, Some(truncate_chars(&label, 128))).await;
-    }
-
-    let mut embed = CreateEmbed::new()
-        .title(truncate_chars(&info.title, 256))
-        .description(truncate_chars(&info.artist, 4096))
-        .colour(Colour::from_rgb(0x1d, 0xb9, 0x54));
-    let mut files = Vec::new();
-    if let Some(cover_id) = &info.cover_art {
-        match shared.nav.cover_art(cover_id).await {
-            Ok(bytes) => {
-                let filename = format!("cover.{}", image_ext(&bytes));
-                files.push(CreateAttachment::bytes(bytes, filename.clone()));
-                embed = embed.image(format!("attachment://{filename}"));
-            }
-            Err(error) => tracing::debug!("cover fetch failed: {error:#}"),
-        }
-    }
-
-    let existing = mirror.lock().await.np_message;
-    let result = match existing {
-        Some(message_id) => {
-            let edit = EditMessage::new().embed(embed);
-            ctx.http
-                .edit_message(target.channel, message_id, &edit, files)
-                .await
-        }
-        None => {
-            let message = CreateMessage::new().embed(embed);
-            ctx.http.send_message(target.channel, files, &message).await
-        }
-    };
-
-    match result {
-        Ok(message) => {
-            let mut state = mirror.lock().await;
-            state.np_message = Some(message.id);
-            state.np_key = Some(key.to_string());
-            drop(state);
-            tracing::info!(guild = %target.guild, title = %info.title, "now playing updated");
-        }
-        Err(error) => {
-            tracing::warn!(guild = %target.guild, "now playing message failed: {error}");
-            mirror.lock().await.np_key = Some(key.to_string());
-        }
-    }
+    let label = format!("{} — {}", info.title, info.artist);
+    set_activity(ctx, shared, key, Some(truncate_chars(&label, 128))).await;
 }
 
 async fn apply_entry(
@@ -1205,7 +1129,6 @@ mod tests {
             title: String::new(),
             artist: String::new(),
             duration,
-            cover_art: None,
             position_ms,
             state: Some("playing".to_string()),
             player_name: Some("Feishin".to_string()),

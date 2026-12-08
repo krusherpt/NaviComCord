@@ -109,9 +109,8 @@ the top 10 matches for the selected `kind` (songs by default); picking one plays
 it directly. `/nplay` switches that guild to manual mode; Feishin takes over again
 as soon as it starts or changes a playing track (or `/njoinme` re-arms it
 explicitly). While music plays, the bot sets its Discord activity to `Playing <title> —
-<artist>` and posts/edits a now-playing embed with cover art in the voice
-channel's text chat. Discord bot profiles cannot show images, so the cover only
-lives in the embed.
+<artist>`. Discord bot profiles are text-only: there is no API for a bot to show
+cover art in its presence, and NaviComCord does not post chat messages.
 `/joinme` and `/play` work per guild, so one process can serve several servers
 at once; each guild has its own player state, queue and drift correction.
 
