@@ -2,7 +2,7 @@
 name = "navicomcord"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.83"
 description = "Navidrome companion for Discord: mirrors your Feishin/Subsonic playback into a voice channel"
 license = "MIT"
 repository = "https://github.com/krusherpt/NaviComCord"
@@ -13,7 +13,7 @@ categories = ["multimedia::audio"]
 [dependencies]
 anyhow = "1"
 dotenvy = "0.15"
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serenity = { version = "0.12", default-features = false, features = [
@@ -25,11 +25,12 @@ serenity = { version = "0.12", default-features = false, features = [
     "rustls_backend",
     "voice",
 ] }
-songbird = { version = "0.4", default-features = false, features = [
+songbird = { version = "0.6", default-features = false, features = [
     "driver",
     "gateway",
     "serenity",
     "rustls",
+    "tungstenite",
 ] }
 # Songbird's symphonia dependency has no format features enabled; enable the
 # codecs/containers the bot can request from Navidrome.

@@ -36,7 +36,7 @@ track changes, but starts each track at offset 0.
 
 ## Requirements
 
-- Rust 1.74+
+- Rust 1.83+
 - A Discord application/bot
 - Navidrome with the Subsonic API enabled
 - `libopus` (built from source by `audiopus_sys`; needs `cmake` on Linux)
@@ -57,6 +57,10 @@ external `ffmpeg` is needed. Navidrome transcodes to `STREAM_FORMAT` server-side
 
 4. Enable **Settings → Advanced → Developer Mode**, then copy the guild ID and
    the voice channel ID (`DISCORD_GUILD_ID`, `DISCORD_VOICE_CHANNEL_ID`).
+
+> The invite must include the **`bot`** scope. Opening the app from the
+> applications list with only `applications.commands` registers the commands but
+> does not add the bot user, so voice joins fail with a gateway timeout.
 
 ## Configuration
 
@@ -112,6 +116,14 @@ systemctl --user daemon-reload
 systemctl --user enable --now navicomcord
 ```
 
+## Troubleshooting
+
+- `gateway response from Discord timed out`: the bot is not a member of
+  `DISCORD_GUILD_ID` (or cannot see the channel). Check `GET /users/@me/guilds`
+  with its token and re-invite with the `bot` scope.
+- No audio, but the join succeeds: check `STREAM_FORMAT` against the server's
+  transcoding support; `mp3` is the safest.
+
 ## Limitations
 
 - One voice channel per process; one followed player at a time.
@@ -119,6 +131,8 @@ systemctl --user enable --now navicomcord
   voice latency (roughly ±1 s after resync).
 - The bot re-encodes to Opus at Songbird's default bitrate; it does not use Opus
   passthrough because Navidrome serves Ogg Opus rather than WebM Opus.
+- Voice joins must be single-flight: songbird cancels an in-progress join when a
+  second one is requested, so NaviComCord issues one join at a time.
 - Credentials live in `.env`; the streaming URL contains them, so do not log it.
 
 ## License

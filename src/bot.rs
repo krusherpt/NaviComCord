@@ -25,6 +25,7 @@ pub struct Shared {
     pub channel_id: Mutex<Option<ChannelId>>,
     pub active: AtomicBool,
     pub force_resync: AtomicBool,
+    joining: AtomicBool,
     poller_started: AtomicBool,
 }
 
@@ -36,6 +37,7 @@ impl Shared {
             channel_id: Mutex::new(cfg.voice_channel_id.map(ChannelId::new)),
             active: AtomicBool::new(cfg.voice_channel_id.is_some()),
             force_resync: AtomicBool::new(false),
+            joining: AtomicBool::new(false),
             poller_started: AtomicBool::new(false),
             cfg,
             nav,
@@ -117,7 +119,7 @@ impl EventHandler for Handler {
             let channel = *shared.channel_id.lock().await;
             if let (Some(guild), Some(channel)) = (shared.cfg.guild_id, channel) {
                 tokio::spawn(async move {
-                    if let Err(error) = ensure_joined(&ctx, GuildId::new(guild), channel).await {
+                    if let Err(error) = ensure_connected(&ctx, GuildId::new(guild), channel).await {
                         tracing::warn!("auto-join failed: {error:#}");
                     }
                 });
@@ -183,7 +185,7 @@ async fn command_join(ctx: &Context, command: &CommandInteraction) -> String {
 
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        if let Err(error) = ensure_joined(&ctx, guild_id, channel).await {
+        if let Err(error) = ensure_connected(&ctx, guild_id, channel).await {
             tracing::warn!("join failed: {error:#}");
         }
     });
@@ -308,7 +310,9 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
         return Ok(());
     }
 
-    ensure_joined(ctx, guild_id, channel).await?;
+    if !ensure_connected(ctx, guild_id, channel).await? {
+        return Ok(());
+    }
 
     let force = shared.force_resync.swap(false, Ordering::SeqCst);
     let (current_song, has_handle) = {
@@ -319,7 +323,7 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
     let song_changed = current_song.as_deref() != Some(entry.id.as_str());
     if song_changed || !has_handle || force {
         let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-        start_track(ctx, shared, guild_id, channel, &entry, offset).await?;
+        start_track(ctx, shared, guild_id, &entry, offset).await?;
         return Ok(());
     }
 
@@ -340,7 +344,7 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
             };
             let Some(handle) = handle else {
                 let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-                return start_track(ctx, shared, guild_id, channel, &entry, offset).await;
+                return start_track(ctx, shared, guild_id, &entry, offset).await;
             };
 
             if was_paused {
@@ -365,7 +369,7 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
                             "stream drifted, restarting at source position"
                         );
                         let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-                        start_track(ctx, shared, guild_id, channel, &entry, offset).await?;
+                        start_track(ctx, shared, guild_id, &entry, offset).await?;
                     }
                 }
                 Err(_) => {
@@ -377,7 +381,7 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
                         .saturating_sub(entry.position_ms);
                     if remaining > 2000 {
                         let offset = start_offset_ms(&entry, shared.cfg.sync_lead_ms);
-                        start_track(ctx, shared, guild_id, channel, &entry, offset).await?;
+                        start_track(ctx, shared, guild_id, &entry, offset).await?;
                     } else {
                         let mut state = shared.state.lock().await;
                         stop_track(&mut state);
@@ -399,11 +403,10 @@ async fn start_track(
     ctx: &Context,
     shared: &Shared,
     guild_id: GuildId,
-    channel: ChannelId,
     entry: &Entry,
     offset_ms: u64,
 ) -> Result<()> {
-    let call = ensure_call(ctx, guild_id, channel).await?;
+    let call = connected_call(ctx, guild_id).await?;
 
     let url = shared.nav.stream_url(&entry.id, offset_ms / 1000)?;
     let input = Input::from(HttpRequest::new(shared.http.clone(), url));
@@ -447,11 +450,8 @@ fn stop_track(state: &mut Mirror) {
     state.artist.clear();
 }
 
-async fn ensure_call(
-    ctx: &Context,
-    guild_id: GuildId,
-    channel: ChannelId,
-) -> Result<Arc<Mutex<Call>>> {
+async fn ensure_connected(ctx: &Context, guild_id: GuildId, channel: ChannelId) -> Result<bool> {
+    let shared = shared();
     let manager = songbird::serenity::get(ctx)
         .await
         .ok_or_else(|| anyhow!("songbird manager missing"))?;
@@ -464,20 +464,36 @@ async fn ensure_call(
                 && call.current_connection().is_some()
         };
         if connected {
-            return Ok(call);
+            return Ok(true);
         }
     }
 
-    let call = manager
-        .join(guild_id, channel)
-        .await
-        .with_context(|| format!("join voice channel {channel}"))?;
-    tracing::info!(%channel, "joined voice channel");
-    Ok(call)
+    // A join is already in flight. songbird cancels an in-progress join when a
+    // second one arrives, so never issue a concurrent join.
+    if shared.joining.swap(true, Ordering::SeqCst) {
+        return Ok(false);
+    }
+
+    let result = manager.join(guild_id, channel).await;
+    shared.joining.store(false, Ordering::SeqCst);
+    match result {
+        Ok(_) => {
+            tracing::info!(%channel, "joined voice channel");
+            Ok(true)
+        }
+        Err(error) => {
+            tracing::warn!("voice join failed: {error:?}");
+            Ok(false)
+        }
+    }
 }
 
-async fn ensure_joined(ctx: &Context, guild_id: GuildId, channel: ChannelId) -> Result<()> {
-    ensure_call(ctx, guild_id, channel).await.map(|_| ())
+async fn connected_call(ctx: &Context, guild_id: GuildId) -> Result<Arc<Mutex<Call>>> {
+    songbird::serenity::get(ctx)
+        .await
+        .ok_or_else(|| anyhow!("songbird manager missing"))?
+        .get(guild_id)
+        .ok_or_else(|| anyhow!("no voice call for guild {guild_id}"))
 }
 
 async fn leave_voice(ctx: &Context, guild_id: GuildId) -> Result<()> {
