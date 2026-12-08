@@ -114,15 +114,18 @@ cover art in its presence, and NaviComCord does not post chat messages.
 `/joinme` and `/play` work per guild, so one process can serve several servers
 at once; each guild has its own player state, queue and drift correction.
 
-## systemd (user service)
+## Docker
 
 ```sh
-cp contrib/navicomcord.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now navicomcord
+cp .env.example .env    # fill in token + Navidrome credentials
+docker compose up -d --build
+docker compose logs -f
 ```
 
-## Troubleshooting
+The compose file reads `.env` at runtime; the image contains only the binary.
+`docker compose restart` picks up `.env` changes.
+
+## Troubleshooting## Troubleshooting
 
 - `gateway response from Discord timed out`: the bot is not a member of the
   guild, or cannot see the channel. Check `GET /users/@me/guilds` with its token

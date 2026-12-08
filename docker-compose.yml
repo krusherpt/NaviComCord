@@ -1,0 +1,8 @@
+services:
+  navicomcord:
+    build: .
+    image: navicomcord:latest
+    container_name: navicomcord
+    env_file: .env
+    restart: unless-stopped
+    init: true

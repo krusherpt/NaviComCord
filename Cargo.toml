@@ -2,7 +2,7 @@
 name = "navicomcord"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.85"
 description = "Navidrome companion for Discord: mirrors your Feishin/Subsonic playback into a voice channel"
 license = "MIT"
 repository = "https://github.com/krusherpt/NaviComCord"
