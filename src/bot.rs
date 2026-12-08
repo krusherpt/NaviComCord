@@ -352,6 +352,12 @@ async fn tick(ctx: &Context, shared: &Shared) -> Result<()> {
             match handle.get_info().await {
                 Ok(info) => {
                     let actual = base + info.position.as_millis() as i64;
+                    tracing::debug!(
+                        actual_ms = actual,
+                        target_ms = target,
+                        drift_ms = actual - target,
+                        "sync check"
+                    );
                     if (actual - target).abs() > shared.cfg.resync_threshold_ms {
                         tracing::info!(
                             drift_ms = actual - target,
@@ -462,10 +468,12 @@ async fn ensure_call(
         }
     }
 
-    manager
+    let call = manager
         .join(guild_id, channel)
         .await
-        .with_context(|| format!("join voice channel {channel}"))
+        .with_context(|| format!("join voice channel {channel}"))?;
+    tracing::info!(%channel, "joined voice channel");
+    Ok(call)
 }
 
 async fn ensure_joined(ctx: &Context, guild_id: GuildId, channel: ChannelId) -> Result<()> {

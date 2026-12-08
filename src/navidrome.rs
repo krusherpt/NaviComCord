@@ -176,10 +176,8 @@ impl Navidrome {
                     .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
             });
         }
-        entries.into_iter().min_by_key(|e| {
-            let stopped = u8::from(e.play_state() == PlayState::Stopped);
-            (stopped, e.minutes_ago)
-        })
+        entries.retain(|e| e.play_state() != PlayState::Stopped);
+        entries.into_iter().min_by_key(|e| e.minutes_ago)
     }
 
     /// Subsonic stream URL for a song, starting at `offset_secs`.
